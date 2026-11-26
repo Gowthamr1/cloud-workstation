@@ -40,21 +40,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Obtaining Tailscale IP..."
+          echo "=================================="
+          echo "TAILSCALE CONFIGURATION"
+          echo "=================================="
 
           TS_IP="$(tailscale ip -4 | head -n1)"
 
           if [[ -z "$TS_IP" ]]; then
-            echo "Could not obtain Tailscale IPv4 address."
+            echo "ERROR: Tailscale IP unavailable."
             exit 1
           fi
 
           echo "Tailscale IP: $TS_IP"
 
-          echo "Checking xRDP configuration..."
-          sudo ls -l /etc/xrdp/xrdp.ini
+          echo "Checking network interface..."
+          ip -brief address show tailscale0
 
-          echo "Configuring xRDP to listen only on Tailscale..."
+          echo "=================================="
+          echo "XRDP CONFIGURATION"
+          echo "=================================="
 
           sudo python3 - "$TS_IP" <<'PY'
           import ipaddress
@@ -76,11 +80,10 @@ jobs:
                   in_globals = stripped.lower() == "[globals]"
                   continue
 
-              if in_globals:
-                  if stripped.lower().startswith("port="):
-                      lines[index] = f"port=tcp://{ip}:3389"
-                      updated = True
-                      break
+              if in_globals and stripped.lower().startswith("port="):
+                  lines[index] = f"port=tcp://{ip}:3389"
+                  updated = True
+                  break
 
           if not updated:
               raise SystemExit(
@@ -89,28 +92,57 @@ jobs:
 
           path.write_text("\n".join(lines) + "\n")
 
-          print(f"xRDP configured for {ip}:3389")
+          print(f"Configured xRDP listener: {ip}:3389")
           PY
 
-          echo "Restarting xRDP..."
+          echo "Verifying saved configuration..."
+          sudo sed -n '1,35p' /etc/xrdp/xrdp.ini
 
-          sudo systemctl restart xrdp
-          sudo systemctl is-active --quiet tailscaled
-          sudo systemctl is-active --quiet xrdp
+          echo "=================================="
+          echo "STARTING XRDP"
+          echo "=================================="
 
-          echo "Checking xRDP listening address..."
+          if ! sudo systemctl restart xrdp; then
+            echo "ERROR: xRDP restart failed."
+
+            echo "----- Systemd information -----"
+            sudo systemctl status xrdp --no-pager -l || true
+
+            echo "----- xRDP logs -----"
+            sudo journalctl -u xrdp -n 80 --no-pager || true
+
+            echo "----- xRDP session manager logs -----"
+            sudo journalctl -u xrdp-sesman -n 50 --no-pager || true
+
+            echo "----- Network interfaces -----"
+            ip -brief address || true
+
+            echo "----- Port availability -----"
+            sudo ss -lntp || true
+
+            exit 1
+          fi
+
+          echo "xRDP restart command succeeded."
+
+          echo "Checking xRDP service..."
+          sudo systemctl status xrdp --no-pager -l
+
+          echo "=================================="
+          echo "VERIFYING LISTENER SECURITY"
+          echo "=================================="
 
           LISTENERS="$(sudo ss -H -lntp 'sport = :3389')"
 
           echo "$LISTENERS"
 
           if ! grep -Fq "${TS_IP}:3389" <<< "$LISTENERS"; then
-            echo "ERROR: xRDP is not listening on the Tailscale IP."
+            echo "ERROR: xRDP is not listening on Tailscale."
             exit 1
           fi
 
           if grep -Eq '0\.0\.0\.0:3389|\*:3389|\[::\]:3389' <<< "$LISTENERS"; then
-            echo "ERROR: Unsafe wildcard xRDP listener detected."
+            echo "ERROR: Unsafe wildcard listener detected."
             exit 1
           fi
 
@@ -135,13 +167,26 @@ jobs:
 
           echo "Tailscale:"
           tailscale ip -4
+          tailscale status
 
           echo "xRDP:"
           systemctl is-active xrdp
 
+          echo "Listening ports:"
+          sudo ss -lntp
+
       - name: Keep runner available for testing
         shell: bash
         run: |
-          echo "Workstation is running."
-          echo "Runner will remain active for up to 5 hours."
+          echo "=================================="
+          echo "CLOUD WORKSTATION IS RUNNING"
+          echo "=================================="
+
+          echo "Tailscale IP:"
+          tailscale ip -4
+
+          echo "RDP Port: 3389"
+          echo "Username: workstation"
+          echo "Runner lifetime: up to 5 hours"
+
           sleep 18000
