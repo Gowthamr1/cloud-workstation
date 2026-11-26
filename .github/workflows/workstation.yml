@@ -132,9 +132,26 @@ jobs:
           echo "VERIFYING LISTENER SECURITY"
           echo "=================================="
 
-          LISTENERS="$(sudo ss -H -lntp 'sport = :3389')"
+          address = line.split()[3]
+          host = address.rsplit(":", 1)[0].strip("[]")
 
-          echo "$LISTENERS"
+          try:
+            actual = ipaddress.ip_address(host)
+          except ValueError:
+            raise SystemExit(f"Unrecognized listener address: {host}")
+
+          if actual.ipv4_mapped:
+            actual = actual.ipv4_mapped
+
+          if actual != expected:
+            raise SystemExit(
+              f"SECURITY FAILURE: Unexpected listener {actual}"
+            )
+            
+          print(f"SUCCESS: Only Tailscale IP {expected} is listening on port 3389.")
+          PY
+
+          echo "Tailscale-only listener verified."
 
           if ! grep -Fq "${TS_IP}:3389" <<< "$LISTENERS"; then
             echo "ERROR: xRDP is not listening on Tailscale."
