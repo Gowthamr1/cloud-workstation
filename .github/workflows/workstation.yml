@@ -1,0 +1,69 @@
+
+name: Cloud Workstation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-workstation
+  cancel-in-progress: false
+
+jobs:
+  workstation:
+    name: Start Ubuntu Workstation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install workstation
+        env:
+          WORKSTATION_PASSWORD: ${{ secrets.WORKSTATION_PASSWORD }}
+        run: |
+          chmod +x scripts/setup.sh
+          sudo --preserve-env=WORKSTATION_PASSWORD \
+            bash scripts/setup.sh
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: cloud-workstation-${{ github.run_id }}
+
+      - name: Configure desktop session
+        run: |
+          sudo systemctl restart xrdp
+          sudo systemctl status xrdp --no-pager
+          sudo systemctl status tailscaled --no-pager
+
+      - name: Verify workstation
+        run: |
+          echo "Ubuntu:"
+          lsb_release -a
+
+          echo "Desktop:"
+          xfce4-session --version || true
+
+          echo "Development tools:"
+          git --version
+          python3 --version
+          node --version
+          npm --version
+
+          echo "Tailscale:"
+          tailscale ip -4
+
+          echo "xRDP:"
+          systemctl is-active xrdp
+
+      - name: Keep runner available for testing
+        run: |
+          echo "Workstation is running."
+          echo "Runner will remain active for up to 5 hours."
+          sleep 18000
+          
