@@ -35,11 +35,67 @@ jobs:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: cloud-workstation-${{ github.run_id }}
 
-      - name: Configure desktop session
+      - name: Secure and start xRDP
+        shell: bash
         run: |
+          set -euo pipefail
+
+          TS_IP="$(tailscale ip -4 | head -n1)"
+
+          if [[ -z "$TS_IP" ]]; then
+            echo "Could not obtain Tailscale IPv4 address."
+            exit 1
+          fi
+
+          echo "Configuring xRDP for Tailscale IP: $TS_IP"
+
+          sudo python3 - "$TS_IP" <<'PY'
+          import sys
+          from pathlib import Path
+
+          ip = sys.argv[1]
+          path = Path("/etc/xrdp/xrdp.ini")
+          lines = path.read_text().splitlines()
+
+          in_globals = False
+          updated = False
+
+          for index, line in enumerate(lines):
+              stripped = line.strip()
+
+              if stripped.startswith("[") and stripped.endswith("]"):
+                  in_globals = stripped.lower() == "[globals]"
+                  continue
+
+              if in_globals and stripped.lower().startswith("port="):
+                  lines[index] = f"port=tcp://{ip}:3389"
+                  updated = True
+                  break
+
+          if not updated:
+              raise SystemExit("Could not find xRDP port setting in [Globals].")
+
+          path.write_text("\n".join(lines) + "\n")
+          PY
+
           sudo systemctl restart xrdp
-          sudo systemctl status xrdp --no-pager
-          sudo systemctl status tailscaled --no-pager
+          sudo systemctl is-active --quiet xrdp
+          sudo systemctl is-active --quiet tailscaled
+
+          echo "Checking xRDP listener..."
+          sudo ss -lntp | grep ':3389'
+
+          if ! sudo ss -lntp | grep -Fq "${TS_IP}:3389"; then
+            echo "xRDP is not listening on the Tailscale IP."
+            exit 1
+          fi
+
+          if sudo ss -lntp | grep -Eq '0\.0\.0\.0:3389|\*:3389|\[::\]:3389'; then
+            echo "Unsafe public-interface xRDP listener detected!"
+            exit 1
+          fi
+
+          echo "Tailscale-only xRDP listener verified."
 
       - name: Verify workstation
         run: |
@@ -66,4 +122,3 @@ jobs:
           echo "Workstation is running."
           echo "Runner will remain active for up to 5 hours."
           sleep 18000
-          
