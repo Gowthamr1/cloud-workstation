@@ -40,6 +40,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "Obtaining Tailscale IP..."
+
           TS_IP="$(tailscale ip -4 | head -n1)"
 
           if [[ -z "$TS_IP" ]]; then
@@ -47,21 +49,21 @@ jobs:
             exit 1
           fi
 
+          echo "Tailscale IP: $TS_IP"
 
-          echo "Checking xRDP configuration file..."
+          echo "Checking xRDP configuration..."
           sudo ls -l /etc/xrdp/xrdp.ini
 
-            echo "Checking Globals section and port setting..."
-            sudo grep -niE '^\[globals\]|^[[:space:]]*[;#]?[[:space:]]*port[[:space:]]*=' \
-            /etc/xrdp/xrdp.ini || true
+          echo "Configuring xRDP to listen only on Tailscale..."
 
-            echo "Checking Python..."
-            python3 --version
+          sudo python3 - "$TS_IP" <<'PY'
+          import ipaddress
           import sys
           from pathlib import Path
 
-          ip = sys.argv[1]
+          ip = str(ipaddress.IPv4Address(sys.argv[1]))
           path = Path("/etc/xrdp/xrdp.ini")
+
           lines = path.read_text().splitlines()
 
           in_globals = False
@@ -74,38 +76,51 @@ jobs:
                   in_globals = stripped.lower() == "[globals]"
                   continue
 
-              if in_globals and stripped.lower().startswith("port="):
-                  lines[index] = f"port=tcp://{ip}:3389"
-                  updated = True
-                  break
+              if in_globals:
+                  if stripped.lower().startswith("port="):
+                      lines[index] = f"port=tcp://{ip}:3389"
+                      updated = True
+                      break
 
           if not updated:
-              raise SystemExit("Could not find xRDP port setting in [Globals].")
+              raise SystemExit(
+                  "Could not find active port setting in [Globals]."
+              )
 
           path.write_text("\n".join(lines) + "\n")
+
+          print(f"xRDP configured for {ip}:3389")
           PY
 
+          echo "Restarting xRDP..."
+
           sudo systemctl restart xrdp
-          sudo systemctl is-active --quiet xrdp
           sudo systemctl is-active --quiet tailscaled
+          sudo systemctl is-active --quiet xrdp
 
-          echo "Checking xRDP listener..."
-          sudo ss -lntp | grep ':3389'
+          echo "Checking xRDP listening address..."
 
-          if ! sudo ss -lntp | grep -Fq "${TS_IP}:3389"; then
-            echo "xRDP is not listening on the Tailscale IP."
+          LISTENERS="$(sudo ss -H -lntp 'sport = :3389')"
+
+          echo "$LISTENERS"
+
+          if ! grep -Fq "${TS_IP}:3389" <<< "$LISTENERS"; then
+            echo "ERROR: xRDP is not listening on the Tailscale IP."
             exit 1
           fi
 
-          if sudo ss -lntp | grep -Eq '0\.0\.0\.0:3389|\*:3389|\[::\]:3389'; then
-            echo "Unsafe public-interface xRDP listener detected!"
+          if grep -Eq '0\.0\.0\.0:3389|\*:3389|\[::\]:3389' <<< "$LISTENERS"; then
+            echo "ERROR: Unsafe wildcard xRDP listener detected."
             exit 1
           fi
 
-          echo "Tailscale-only xRDP listener verified."
+          echo "SUCCESS: xRDP is restricted to Tailscale."
 
       - name: Verify workstation
+        shell: bash
         run: |
+          set -euo pipefail
+
           echo "Ubuntu:"
           lsb_release -a
 
@@ -125,6 +140,7 @@ jobs:
           systemctl is-active xrdp
 
       - name: Keep runner available for testing
+        shell: bash
         run: |
           echo "Workstation is running."
           echo "Runner will remain active for up to 5 hours."
