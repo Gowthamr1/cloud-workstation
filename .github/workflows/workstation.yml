@@ -47,8 +47,6 @@ jobs:
             exit 1
           fi
 
-          echo "Configuring xRDP for Tailscale IP: $TS_IP"
-
 
           echo "Checking xRDP configuration file..."
           sudo ls -l /etc/xrdp/xrdp.ini
@@ -59,8 +57,6 @@ jobs:
 
             echo "Checking Python..."
             python3 --version
-
-          sudo python3 - "$TS_IP" <<'PY'
           import sys
           from pathlib import Path
 
