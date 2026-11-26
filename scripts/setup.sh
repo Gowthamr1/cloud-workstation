@@ -2,7 +2,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $EUID -ne 0 ]]; then
+if [[ "$EUID" -ne 0 ]]; then
   echo "Run this script using sudo."
   exit 1
 fi
@@ -14,11 +14,34 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 
-echo "Updating Ubuntu..."
+echo "Updating package lists..."
 apt-get update
-apt-get upgrade -y
 
 echo "Installing desktop and development tools..."
+
+# Prevent xRDP from starting before Tailscale is connected.
+POLICY_RC="/usr/sbin/policy-rc.d"
+
+if [[ -e "$POLICY_RC" ]]; then
+  echo "Existing policy-rc.d found. Refusing to overwrite it."
+  exit 1
+fi
+
+cat > "$POLICY_RC" <<'POLICY'
+#!/bin/sh
+case "${1:-}" in
+  xrdp|xrdp-sesman) exit 101 ;;
+  *) exit 0 ;;
+esac
+POLICY
+
+chmod 755 "$POLICY_RC"
+
+cleanup() {
+  rm -f "$POLICY_RC"
+}
+trap cleanup EXIT
+
 apt-get install -y \
   xfce4 xfce4-goodies \
   xrdp dbus-x11 \
@@ -27,20 +50,26 @@ apt-get install -y \
   nodejs npm zsh tmux \
   ca-certificates openssl
 
+cleanup
+trap - EXIT
+
 echo "Creating workstation user..."
+
 if ! id workstation >/dev/null 2>&1; then
   useradd --create-home --shell /bin/bash workstation
 fi
 
-echo "workstation:${WORKSTATION_PASSWORD}" | chpasswd
+printf '%s:%s\n' "workstation" "$WORKSTATION_PASSWORD" | chpasswd
 unset WORKSTATION_PASSWORD
 
 echo "Configuring XFCE..."
-echo "xfce4-session" > /home/workstation/.xsession
+printf '%s\n' "xfce4-session" > /home/workstation/.xsession
 chown workstation:workstation /home/workstation/.xsession
 
-echo "Configuring xRDP..."
 adduser xrdp ssl-cert || true
+
+# Ensure xRDP is installed but not running yet.
+systemctl stop xrdp xrdp-sesman 2>/dev/null || true
 systemctl enable xrdp
 
 echo "Checking installations..."
@@ -49,5 +78,5 @@ python3 --version
 node --version
 npm --version
 
-echo "Ubuntu workstation setup completed."
-
+echo "Workstation installation completed."
+echo "xRDP will start only after Tailscale is connected."
