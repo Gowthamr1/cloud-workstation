@@ -63,15 +63,16 @@ printf '%s:%s\n' "workstation" "$WORKSTATION_PASSWORD" | chpasswd
 unset WORKSTATION_PASSWORD
 
 echo "Configuring XFCE..."
-cat > /home/workstation/.xsession <<'XS'
-#!/bin/sh
-unset DBUS_SESSION_BUS_ADDRESS
-unset XDG_RUNTIME_DIR
-exec dbus-launch --exit-with-session startxfce4
-XS
-chmod 755 /home/workstation/.xsession
-chown workstation:workstation /home/workstation/.xsession
-
+LAST=""
+for i in $(seq 1 300); do
+  sleep 60
+  CUR="$(sudo md5sum /home/workstation/.xsession-errors 2>/dev/null || true)"
+  if [[ -n "$CUR" && "$CUR" != "$LAST" ]]; then
+    echo "----- .xsession-errors -----"
+    sudo tail -n 60 /home/workstation/.xsession-errors
+    LAST="$CUR"
+  fi
+done
 
 adduser xrdp ssl-cert || true
 
