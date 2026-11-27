@@ -62,15 +62,34 @@ printf '%s:%s\n' "workstation" "$WORKSTATION_PASSWORD" | chpasswd
 unset WORKSTATION_PASSWORD
 
 echo "Configuring XFCE..."
+
+# Pre-create the user's config directories with correct ownership.
+install -d -o workstation -g workstation -m 700 \
+  /home/workstation/.config \
+  /home/workstation/.cache \
+  /home/workstation/.local \
+  /home/workstation/.local/share
+
+# The xRDP session inherits the GitHub runner's environment
+# (XDG_CONFIG_HOME=/home/runner/.config, SSH/GPG agents, etc.), which breaks
+# XFCE's D-Bus setup. Start the desktop with a completely clean environment.
 cat > /home/workstation/.xsession <<'XS'
 #!/bin/sh
-export XDG_CONFIG_DIRS=/etc/xdg
-export XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share
-export XDG_CURRENT_DESKTOP=XFCE
-export XDG_SESSION_DESKTOP=xfce
-unset DBUS_SESSION_BUS_ADDRESS
-unset XDG_RUNTIME_DIR
-exec dbus-launch --exit-with-session startxfce4
+exec env -i \
+  HOME=/home/workstation \
+  USER=workstation \
+  LOGNAME=workstation \
+  SHELL=/bin/bash \
+  LANG=C.UTF-8 \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  DISPLAY="$DISPLAY" \
+  XAUTHORITY="${XAUTHORITY:-/home/workstation/.Xauthority}" \
+  XDG_CONFIG_DIRS=/etc/xdg \
+  XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share \
+  XDG_CURRENT_DESKTOP=XFCE \
+  XDG_SESSION_DESKTOP=xfce \
+  XDG_SESSION_TYPE=x11 \
+  dbus-launch --exit-with-session startxfce4
 XS
 chmod 755 /home/workstation/.xsession
 chown workstation:workstation /home/workstation/.xsession
