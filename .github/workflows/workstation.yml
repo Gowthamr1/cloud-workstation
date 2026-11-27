@@ -1,4 +1,3 @@
-
 name: Cloud Workstation
 
 on:
@@ -86,9 +85,7 @@ jobs:
                   break
 
           if not updated:
-              raise SystemExit(
-                  "Could not find active port setting in [Globals]."
-              )
+              raise SystemExit("Could not find active port setting in [Globals].")
 
           path.write_text("\n".join(lines) + "\n")
 
@@ -96,7 +93,7 @@ jobs:
           PY
 
           echo "Verifying saved configuration..."
-          sudo sed -n '1,35p' /etc/xrdp/xrdp.ini
+          sudo grep -n '^port=' /etc/xrdp/xrdp.ini
 
           echo "=================================="
           echo "STARTING XRDP"
@@ -139,21 +136,7 @@ jobs:
           echo "$LISTENERS"
 
           if [[ "$LISTENERS" != "${TS_IP}:3389" ]]; then
-             echo "ERROR: xRDP must listen only on ${TS_IP}:3389."
-             exit 1
-           fi
-
-           echo "SUCCESS: xRDP is restricted to Tailscale."
-
-          echo "Tailscale-only listener verified."
-
-          if ! grep -Fq "${TS_IP}:3389" <<< "$LISTENERS"; then
-            echo "ERROR: xRDP is not listening on Tailscale."
-            exit 1
-          fi
-
-          if grep -Eq '0\.0\.0\.0:3389|\*:3389|\[::\]:3389' <<< "$LISTENERS"; then
-            echo "ERROR: Unsafe wildcard listener detected."
+            echo "ERROR: xRDP must listen only on ${TS_IP}:3389."
             exit 1
           fi
 
