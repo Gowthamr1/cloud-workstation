@@ -63,8 +63,15 @@ printf '%s:%s\n' "workstation" "$WORKSTATION_PASSWORD" | chpasswd
 unset WORKSTATION_PASSWORD
 
 echo "Configuring XFCE..."
-printf '%s\n' "xfce4-session" > /home/workstation/.xsession
+cat > /home/workstation/.xsession <<'XS'
+#!/bin/sh
+unset DBUS_SESSION_BUS_ADDRESS
+unset XDG_RUNTIME_DIR
+exec dbus-launch --exit-with-session startxfce4
+XS
+chmod 755 /home/workstation/.xsession
 chown workstation:workstation /home/workstation/.xsession
+
 
 adduser xrdp ssl-cert || true
 
