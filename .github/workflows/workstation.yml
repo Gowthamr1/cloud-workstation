@@ -169,7 +169,7 @@ jobs:
           echo "Listening ports:"
           sudo ss -lntp
 
-      - name: Keep runner available for testing
+      - name: Keep runner available and watch desktop logs
         shell: bash
         run: |
           echo "=================================="
@@ -183,4 +183,16 @@ jobs:
           echo "Username: workstation"
           echo "Runner lifetime: up to 5 hours"
 
-          sleep 18000
+          # Print desktop logs whenever they change (about 5 hours total).
+          LAST=""
+          for i in $(seq 1 600); do
+            sleep 30
+            CUR="$(sudo cat /home/workstation/.xsession-errors /var/log/xrdp-sesman.log 2>/dev/null | md5sum || true)"
+            if [[ "$CUR" != "$LAST" ]]; then
+              echo "----- $(date -u +%T) .xsession-errors -----"
+              sudo tail -n 60 /home/workstation/.xsession-errors 2>/dev/null || echo "(file not found)"
+              echo "----- xrdp-sesman journal -----"
+              sudo journalctl -u xrdp-sesman -n 30 --no-pager || true
+              LAST="$CUR"
+            fi
+          done
