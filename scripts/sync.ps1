@@ -228,6 +228,7 @@ switch ($Mode) {
             # Copy only if remote subfolder exists.
             $lsCheck = & $rclone lsf "$remoteBase/$folder" --config $rcloneConf 2>&1
             if ($LASTEXITCODE -ne 0) {
+                $global:LASTEXITCODE = 0
                 Write-SyncLog "Remote folder $remoteBase/$folder does not exist yet; starting empty."
                 continue
             }

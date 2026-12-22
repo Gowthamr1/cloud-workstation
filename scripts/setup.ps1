@@ -115,18 +115,39 @@ try {
 }
 
 if ($InstallApps) {
-    Write-Host 'Installing optional desktop apps via Chocolatey...'
-    if (Get-Command choco -ErrorAction SilentlyContinue) {
-        $packages = @('googlechrome', 'vscode')
-        foreach ($pkg in $packages) {
-            Write-Host "Installing $pkg..."
-            & choco install $pkg -y --no-progress --limit-output
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Chocolatey failed to install '$pkg' (exit code $LASTEXITCODE). Continuing..."
-            }
+    Write-Host 'Installing optional desktop apps...'
+
+    # Install Google Chrome directly from Google (avoids frequent Chocolatey checksum lag)
+    # and verify Google's Authenticode signature before installing.
+    Write-Host 'Installing Google Chrome...'
+    $chromeMsi = Join-Path $env:TEMP 'googlechromestandaloneenterprise64.msi'
+    try {
+        Invoke-WebRequest -Uri 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' -OutFile $chromeMsi -UseBasicParsing
+        $sig = Get-AuthenticodeSignature -FilePath $chromeMsi
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google LLC') {
+            throw "Unexpected signature on Chrome installer: $($sig.Status) / $($sig.SignerCertificate.Subject)"
         }
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$chromeMsi`"", '/qn', '/norestart') -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+            Write-Warning "Google Chrome MSI exited with code $($proc.ExitCode). Continuing..."
+        } else {
+            Write-Host 'Google Chrome installed successfully (signature verified).'
+        }
+    } catch {
+        Write-Warning "Google Chrome install failed: $($_.Exception.Message). Continuing..."
+    } finally {
+        Remove-Item -Path $chromeMsi -Force -ErrorAction SilentlyContinue
+    }
+
+    if (Get-Command choco -ErrorAction SilentlyContinue) {
+        Write-Host 'Installing vscode...'
+        & choco install vscode -y --no-progress --limit-output
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Chocolatey failed to install 'vscode' (exit code $LASTEXITCODE). Continuing..."
+        }
+        $global:LASTEXITCODE = 0
     } else {
-        Write-Warning 'Chocolatey not found; skipping optional app installation.'
+        Write-Warning 'Chocolatey not found; skipping VS Code installation.'
     }
 } else {
     Write-Host 'Skipping optional desktop app installation (install_apps=false).'

@@ -202,6 +202,8 @@ jobs:
 
           # Non-destructive restore from Google Drive -> C:\Workstation.
           & $syncDest -Mode restore
+          # Reset LASTEXITCODE so expected non-zero probes inside sync.ps1 don't fail this step.
+          $global:LASTEXITCODE = 0
 
           # Create desktop shortcuts on Public Desktop and a workstation-only logon launcher.
           $pwshExe = (Get-Command pwsh).Source
