@@ -2,6 +2,22 @@ name: Cloud Workstation
 
 on:
   workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Session lifetime in minutes (15-320)"
+        required: false
+        default: "300"
+        type: string
+      install_apps:
+        description: "Install Google Chrome and VS Code via Chocolatey"
+        required: false
+        default: true
+        type: boolean
+      hostname:
+        description: "Optional Tailscale hostname (blank = cloud-workstation-<run_id>)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -12,187 +28,261 @@ concurrency:
 
 jobs:
   workstation:
-    name: Start Ubuntu Workstation
-    runs-on: ubuntu-24.04
+    name: Start Windows Cloud Workstation
+    runs-on: windows-2025
     timeout-minutes: 330
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install workstation
+      - name: Prepare Tailscale hostname and session settings
+        id: config
+        shell: pwsh
+        env:
+          INPUT_DURATION: ${{ inputs.duration_minutes }}
+          INPUT_HOSTNAME: ${{ inputs.hostname }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $duration = 300
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_DURATION)) {
+            $parsed = 0
+            if (-not [int]::TryParse($env:INPUT_DURATION.Trim(), [ref]$parsed)) {
+              throw "Invalid duration_minutes '$($env:INPUT_DURATION)'. Enter an integer between 15 and 320."
+            }
+            $duration = [Math]::Max(15, [Math]::Min(320, $parsed))
+          }
+
+          $rawHost = if ([string]::IsNullOrWhiteSpace($env:INPUT_HOSTNAME)) {
+            "cloud-workstation-$($env:RUN_ID)"
+          } else {
+            $env:INPUT_HOSTNAME.Trim().ToLowerInvariant()
+          }
+
+          # Tailscale hostnames must be valid DNS labels (a-z, 0-9, '-', 1-63 chars).
+          $cleanHost = ($rawHost -replace '[^a-z0-9-]', '-').Trim('-')
+          if ($cleanHost.Length -gt 63) {
+            $cleanHost = $cleanHost.Substring(0, 63).TrimEnd('-')
+          }
+          if ([string]::IsNullOrWhiteSpace($cleanHost)) {
+            $cleanHost = "cloud-workstation-$($env:RUN_ID)"
+          }
+
+          "duration_minutes=$duration" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "ts_hostname=$cleanHost" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Configured session duration: $duration minutes"
+          Write-Host "Configured Tailscale hostname: $cleanHost"
+
+      - name: Set up Windows workstation
+        shell: pwsh
         env:
           WORKSTATION_PASSWORD: ${{ secrets.WORKSTATION_PASSWORD }}
+          INSTALL_APPS: ${{ inputs.install_apps }}
         run: |
-          chmod +x scripts/setup.sh
-          sudo --preserve-env=WORKSTATION_PASSWORD \
-            bash scripts/setup.sh
+          $ErrorActionPreference = 'Stop'
+          $installApps = ($env:INSTALL_APPS -eq 'true')
+          & .\scripts\setup.ps1 -InstallApps:$installApps
 
       - name: Connect Tailscale
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          hostname: cloud-workstation-${{ github.run_id }}
+          hostname: ${{ steps.config.outputs.ts_hostname }}
 
-      - name: Secure and start xRDP
-        shell: bash
+      - name: Restrict RDP strictly to Tailscale and start service
+        id: tailscale
+        shell: pwsh
         run: |
-          set -euo pipefail
+          $ErrorActionPreference = 'Stop'
 
-          echo "=================================="
-          echo "TAILSCALE CONFIGURATION"
-          echo "=================================="
+          Write-Host "=================================="
+          Write-Host "TAILSCALE CONFIGURATION"
+          Write-Host "=================================="
 
-          TS_IP="$(tailscale ip -4 | head -n1)"
+          $tsCmd = Get-Command tailscale -ErrorAction SilentlyContinue
+          if (-not $tsCmd) {
+            $fallback = 'C:\Program Files\Tailscale\tailscale.exe'
+            if (Test-Path $fallback) {
+              $tsExe = $fallback
+            } else {
+              throw "tailscale CLI not found on PATH or at $fallback."
+            }
+          } else {
+            $tsExe = $tsCmd.Source
+          }
 
-          if [[ -z "$TS_IP" ]]; then
-            echo "ERROR: Tailscale IP unavailable."
-            exit 1
-          fi
+          $tsIp = (& $tsExe ip -4 | Select-Object -First 1)
+          if ($tsIp) { $tsIp = $tsIp.Trim() }
+          if ([string]::IsNullOrWhiteSpace($tsIp)) {
+            throw "Tailscale IPv4 address is unavailable."
+          }
 
-          echo "Tailscale IP: $TS_IP"
+          $parsedIp = $null
+          if (-not [System.Net.IPAddress]::TryParse($tsIp, [ref]$parsedIp) -or $parsedIp.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            throw "Unexpected Tailscale IPv4 address: '$tsIp'"
+          }
 
-          echo "Checking network interface..."
-          ip -brief address show tailscale0
+          # Verify IP belongs to the Tailscale CGNAT range (100.64.0.0/10).
+          $bytes = $parsedIp.GetAddressBytes()
+          if ($bytes[0] -ne 100 -or $bytes[1] -lt 64 -or $bytes[1] -gt 127) {
+            throw "IP '$tsIp' is outside the Tailscale CGNAT range (100.64.0.0/10)."
+          }
 
-          echo "=================================="
-          echo "XRDP CONFIGURATION"
-          echo "=================================="
+          Write-Host "Tailscale IPv4: $tsIp"
 
-          sudo python3 - "$TS_IP" <<'PY'
-          import ipaddress
-          import sys
-          from pathlib import Path
+          # Find the network interface owning the Tailscale IPv4 address.
+          $tsNetIp = Get-NetIPAddress -IPAddress $tsIp -AddressFamily IPv4 -ErrorAction Stop | Select-Object -First 1
+          $tsInterface = $tsNetIp.InterfaceAlias
+          Write-Host "Tailscale Interface: $tsInterface"
 
-          ip = str(ipaddress.IPv4Address(sys.argv[1]))
-          path = Path("/etc/xrdp/xrdp.ini")
+          Write-Host "=================================="
+          Write-Host "WINDOWS FIREWALL & RDP HARDENING"
+          Write-Host "=================================="
 
-          lines = path.read_text().splitlines()
+          # Disable all built-in Remote Desktop inbound rules so port 3389 is never exposed publicly.
+          $builtInRules = Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -Direction Inbound -ErrorAction SilentlyContinue
+          if ($builtInRules) {
+            $builtInRules | Disable-NetFirewallRule -ErrorAction SilentlyContinue
+          }
 
-          in_globals = False
-          updated = False
+          # Remove any stale custom rules from prior steps.
+          Remove-NetFirewallRule -Name 'CloudWorkstation-RDP-Tailscale-TCP', 'CloudWorkstation-RDP-Tailscale-UDP' -ErrorAction SilentlyContinue
 
-          for index, line in enumerate(lines):
-              stripped = line.strip()
+          # Allow RDP (TCP & UDP 3389) strictly on the Tailscale interface, local IP, and Tailscale subnet.
+          # Profile Any ensures connectivity even when Windows classifies the tunnel adapter as Public.
+          New-NetFirewallRule `
+            -Name 'CloudWorkstation-RDP-Tailscale-TCP' `
+            -DisplayName 'Cloud Workstation RDP over Tailscale (TCP)' `
+            -Direction Inbound `
+            -Action Allow `
+            -Enabled True `
+            -Profile Any `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -LocalAddress $tsIp `
+            -RemoteAddress '100.64.0.0/10' `
+            -InterfaceAlias $tsInterface | Out-Null
 
-              if stripped.startswith("[") and stripped.endswith("]"):
-                  in_globals = stripped.lower() == "[globals]"
-                  continue
+          New-NetFirewallRule `
+            -Name 'CloudWorkstation-RDP-Tailscale-UDP' `
+            -DisplayName 'Cloud Workstation RDP over Tailscale (UDP)' `
+            -Direction Inbound `
+            -Action Allow `
+            -Enabled True `
+            -Profile Any `
+            -Protocol UDP `
+            -LocalPort 3389 `
+            -LocalAddress $tsIp `
+            -RemoteAddress '100.64.0.0/10' `
+            -InterfaceAlias $tsInterface | Out-Null
 
-              if in_globals and stripped.lower().startswith("port="):
-                  lines[index] = f"port=tcp://{ip}:3389"
-                  updated = True
-                  break
+          # Start/restart Remote Desktop Services.
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 2
 
-          if not updated:
-              raise SystemExit("Could not find active port setting in [Globals].")
+          $termSvc = Get-Service -Name TermService
+          if ($termSvc.Status -ne 'Running') {
+            throw "TermService failed to start. Current status: $($termSvc.Status)"
+          }
 
-          path.write_text("\n".join(lines) + "\n")
+          # Verify port 3389 is listening.
+          $listeners = Get-NetTCPConnection -State Listen -LocalPort 3389 -ErrorAction SilentlyContinue
+          if (-not $listeners) {
+            throw "No TCP listener found on port 3389 after starting TermService."
+          }
 
-          print(f"Configured xRDP listener: {ip}:3389")
-          PY
+          # Double-check that no built-in broad inbound RDP rule remains enabled.
+          $openBuiltIn = Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -Direction Inbound -Enabled True -ErrorAction SilentlyContinue
+          if ($openBuiltIn) {
+            throw "Security check failed: built-in Remote Desktop firewall rules are still enabled."
+          }
 
-          echo "Verifying saved configuration..."
-          sudo grep -n '^port=' /etc/xrdp/xrdp.ini
-
-          echo "=================================="
-          echo "STARTING XRDP"
-          echo "=================================="
-
-          if ! sudo systemctl restart xrdp; then
-            echo "ERROR: xRDP restart failed."
-
-            echo "----- Systemd information -----"
-            sudo systemctl status xrdp --no-pager -l || true
-
-            echo "----- xRDP logs -----"
-            sudo journalctl -u xrdp -n 80 --no-pager || true
-
-            echo "----- xRDP session manager logs -----"
-            sudo journalctl -u xrdp-sesman -n 50 --no-pager || true
-
-            echo "----- Network interfaces -----"
-            ip -brief address || true
-
-            echo "----- Port availability -----"
-            sudo ss -lntp || true
-
-            exit 1
-          fi
-
-          echo "xRDP restart command succeeded."
-
-          echo "Checking xRDP service..."
-          sudo systemctl status xrdp --no-pager -l
-
-          echo "=================================="
-          echo "VERIFYING LISTENER SECURITY"
-          echo "=================================="
-
-          sleep 2
-          LISTENERS="$(sudo ss -H -lnt 'sport = :3389' | awk '{print $4}')"
-
-          echo "Listeners on port 3389:"
-          echo "$LISTENERS"
-
-          if [[ "$LISTENERS" != "${TS_IP}:3389" ]]; then
-            echo "ERROR: xRDP must listen only on ${TS_IP}:3389."
-            exit 1
-          fi
-
-          echo "SUCCESS: xRDP is restricted to Tailscale."
+          Write-Host "SUCCESS: RDP is restricted to Tailscale ($tsInterface / $tsIp / 100.64.0.0/10)."
+          "ts_ip=$tsIp" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "ts_interface=$tsInterface" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Verify workstation
-        shell: bash
+        shell: pwsh
+        env:
+          TS_IP: ${{ steps.tailscale.outputs.ts_ip }}
         run: |
-          set -euo pipefail
+          $ErrorActionPreference = 'Stop'
 
-          echo "Ubuntu:"
-          lsb_release -a
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $drive = Get-PSDrive -Name C
 
-          echo "Desktop:"
-          xfce4-session --version || true
+          Write-Host "OS: $($os.Caption) (Build $($os.BuildNumber), Version $($os.Version))"
+          Write-Host "CPU cores: $($cs.NumberOfLogicalProcessors)"
+          Write-Host "RAM: $([Math]::Round($cs.TotalPhysicalMemory / 1GB, 1)) GB"
+          Write-Host "C: Free: $([Math]::Round($drive.Free / 1GB, 1)) GB"
 
-          echo "Development tools:"
+          Write-Host "`nDevelopment tools:"
           git --version
-          python3 --version
+          python --version
           node --version
           npm --version
 
-          echo "Tailscale:"
-          tailscale ip -4
+          Write-Host "`nRDP & Firewall:"
+          Get-Service -Name TermService | Select-Object Name, Status, StartType | Format-Table -AutoSize
+          Get-NetFirewallRule -Name 'CloudWorkstation-RDP-Tailscale-*' |
+            Select-Object Name, Enabled, Action, Profile |
+            Format-Table -AutoSize
+
+          Write-Host "Listening on port 3389:"
+          Get-NetTCPConnection -State Listen -LocalPort 3389 |
+            Select-Object LocalAddress, LocalPort, State |
+            Format-Table -AutoSize
+
+          Write-Host "Tailscale status:"
           tailscale status
 
-          echo "xRDP:"
-          systemctl is-active xrdp
+          Write-Host "Active workstation user:"
+          Get-LocalUser -Name workstation | Select-Object Name, Enabled, PasswordLastSet | Format-Table -AutoSize
 
-          echo "Listening ports:"
-          sudo ss -lntp
-
-      - name: Keep runner available and watch desktop logs
-        shell: bash
+      - name: Keep runner available and monitor RDP sessions
+        shell: pwsh
+        env:
+          DURATION_MINUTES: ${{ steps.config.outputs.duration_minutes }}
+          TS_IP: ${{ steps.tailscale.outputs.ts_ip }}
+          TS_HOSTNAME: ${{ steps.config.outputs.ts_hostname }}
         run: |
-          echo "=================================="
-          echo "CLOUD WORKSTATION IS RUNNING"
-          echo "=================================="
+          $ErrorActionPreference = 'Continue'
+          $durationMinutes = [int]$env:DURATION_MINUTES
+          $deadline = (Get-Date).AddMinutes($durationMinutes)
 
-          echo "Tailscale IP:"
-          tailscale ip -4
+          Write-Host "=================================="
+          Write-Host "CLOUD WORKSTATION IS RUNNING"
+          Write-Host "=================================="
+          Write-Host "Tailscale IP : $($env:TS_IP)"
+          Write-Host "Hostname     : $($env:TS_HOSTNAME)"
+          Write-Host "RDP Port     : 3389 (NLA + TLS enabled)"
+          Write-Host "Username     : workstation"
+          Write-Host "Password     : (WORKSTATION_PASSWORD secret)"
+          Write-Host "Session time : $durationMinutes minutes (until $($deadline.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC)"
+          Write-Host "=================================="
+          Write-Host "Connect with Remote Desktop (mstsc) to: $($env:TS_IP):3389"
+          Write-Host "Cancel this workflow run in GitHub Actions when you are done."
 
-          echo "RDP Port: 3389"
-          echo "Username: workstation"
-          echo "Runner lifetime: up to 5 hours"
+          $lastSnapshot = ''
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 30
 
-          # Print desktop logs whenever they change (about 5 hours total).
-          LAST=""
-          for i in $(seq 1 600); do
-            sleep 30
-            CUR="$(sudo cat /home/workstation/.xsession-errors /var/log/xrdp-sesman.log 2>/dev/null | md5sum || true)"
-            if [[ "$CUR" != "$LAST" ]]; then
-              echo "----- $(date -u +%T) .xsession-errors -----"
-              sudo tail -n 60 /home/workstation/.xsession-errors 2>/dev/null || echo "(file not found)"
-              echo "----- xrdp-sesman journal -----"
-              sudo journalctl -u xrdp-sesman -n 30 --no-pager || true
-              LAST="$CUR"
-            fi
-          done
+            $svcStatus = (Get-Service -Name TermService -ErrorAction SilentlyContinue).Status
+            $sessions = (qwinsta 2>$null | Out-String).Trim()
+            $snapshot = "$svcStatus`n$sessions"
+
+            if ($snapshot -ne $lastSnapshot) {
+              $stamp = (Get-Date).ToUniversalTime().ToString('HH:mm:ss')
+              Write-Host "----- $stamp UTC | TermService: $svcStatus -----"
+              if ($sessions) {
+                Write-Host $sessions
+              }
+              $lastSnapshot = $snapshot
+            }
+          }
+
+          Write-Host "Session duration reached ($durationMinutes minutes). Shutting down runner."
