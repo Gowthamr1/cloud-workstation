@@ -174,6 +174,22 @@ jobs:
           $remoteName = if ($sections -contains 'gdrive') { 'gdrive' } else { $sections[0] }
           Write-Host "Using rclone remote: [$remoteName]"
 
+          # Warn (without printing any secrets) if the remote isn't restricted to isolated access.
+          $escapedRemote = [regex]::Escape($remoteName)
+          $sectionMatch = [regex]::Match($confText, "(?ms)^\s*\[$escapedRemote\]\s*\r?\n(.*?)(?=^\s*\[|\z)")
+          if ($sectionMatch.Success) {
+            $body = $sectionMatch.Groups[1].Value
+            $isDriveFile = $body -match '(?m)^\s*scope\s*=\s*drive\.file\s*$'
+            $hasRootFolder = $body -match '(?m)^\s*root_folder_id\s*=\s*\S+'
+            if ($isDriveFile) {
+              Write-Host "Google Drive isolation: ENABLED (scope = drive.file; cannot access other personal Drive files)."
+            } elseif ($hasRootFolder) {
+              Write-Host "Google Drive isolation: root_folder_id configured."
+            } else {
+              Write-Warning "Remote [$remoteName] does not set 'scope = drive.file' or 'root_folder_id'. For strict isolation from your other Drive files, reconfigure rclone with scope = drive.file."
+            }
+          }
+
           $configObj = @{
             remote       = $remoteName
             remoteFolder = $env:REMOTE_FOLDER

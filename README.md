@@ -51,9 +51,12 @@ Run this once on your **local computer** (never inside a public repo or chat):
    ```
    - Press `n` → name it **`gdrive`** (if you pick another name, the workflow auto-detects the first section).
    - Storage type: choose **Google Drive** (`drive`).
-   - Scope: choose **`1`** (Full access).
+   - Scope: choose **`drive.file`** (usually option **`3`** — *"Access to files created by rclone only"*). **This isolates your workstation completely**: Google blocks rclone from seeing, reading, modifying, or deleting any of your personal files/photos/folders in Google Drive.
+   - Leave `root_folder_id` **blank** (do not pre-create the folder in the browser when using `drive.file` — let rclone create `cloud-workstation/` itself on the first run; you can still view it in the Google Drive web UI afterwards).
    - Leave Client ID/Secret blank for quick setup (or create your own free Google Cloud OAuth Client ID for faster, rate-limit-free syncing).
    - Complete the browser sign-in with your Google account (e.g., your 5 TB plan).
+
+> **Alternative (lock to a manually created folder):** If you specifically want to lock rclone to a folder you created manually in the Google Drive web UI, create a Google Cloud **Service Account**, share only that one folder with the service account email, and set `root_folder_id` to that folder's ID in `rclone.conf`.
 3. Find your config file path:
    ```powershell
    rclone config file
@@ -94,6 +97,7 @@ Google Drive/cloud-workstation/
 ## Security & limits
 
 - Port `3389` is never opened to the public internet — all default inbound `Remote Desktop` firewall rules are disabled, and custom rules restrict traffic to the Tailscale interface, Tailscale IP, and `100.64.0.0/10`.
+- **Isolated Google Drive access:** Using `scope = drive.file` guarantees Google's API blocks the workstation from touching any personal files outside the files/folders created by rclone, and `Z:\` mounts only `cloud-workstation/drive/` (not your Drive root).
 - `WORKSTATION_PASSWORD` and `RCLONE_CONF` are never printed to logs. `rclone.conf` is ACL-restricted while running and deleted in the `if: always()` cleanup step.
 - Google Drive's daily upload limit is ~750 GB/day. Keep giant media/archives directly on **`Z:\`** instead of inside `C:\Workstation\Workspace` so boot/shutdown stays fast.
 - Using a **private repository** is strongly recommended for cloud workstation workflows (and keeps usage cleaner under GitHub Actions ToS).
