@@ -18,6 +18,21 @@ on:
         required: false
         default: ""
         type: string
+      enable_persistence:
+        description: "Enable Google Drive persistence via rclone (requires RCLONE_CONF secret)"
+        required: false
+        default: true
+        type: boolean
+      sync_interval_minutes:
+        description: "Auto-sync interval in minutes (5-60)"
+        required: false
+        default: "10"
+        type: string
+      remote_folder:
+        description: "Folder inside Google Drive for workstation data"
+        required: false
+        default: "cloud-workstation"
+        type: string
 
 permissions:
   contents: read
@@ -36,12 +51,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare Tailscale hostname and session settings
+      - name: Prepare session and persistence settings
         id: config
         shell: pwsh
         env:
           INPUT_DURATION: ${{ inputs.duration_minutes }}
           INPUT_HOSTNAME: ${{ inputs.hostname }}
+          INPUT_ENABLE_PERSISTENCE: ${{ inputs.enable_persistence }}
+          INPUT_SYNC_INTERVAL: ${{ inputs.sync_interval_minutes }}
+          INPUT_REMOTE_FOLDER: ${{ inputs.remote_folder }}
+          HAS_RCLONE_CONF: ${{ secrets.RCLONE_CONF != '' }}
           RUN_ID: ${{ github.run_id }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -55,13 +74,20 @@ jobs:
             $duration = [Math]::Max(15, [Math]::Min(320, $parsed))
           }
 
+          $syncInterval = 10
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_SYNC_INTERVAL)) {
+            $parsedSync = 0
+            if (-not [int]::TryParse($env:INPUT_SYNC_INTERVAL.Trim(), [ref]$parsedSync)) {
+              throw "Invalid sync_interval_minutes '$($env:INPUT_SYNC_INTERVAL)'. Enter an integer between 5 and 60."
+            }
+            $syncInterval = [Math]::Max(5, [Math]::Min(60, $parsedSync))
+          }
+
           $rawHost = if ([string]::IsNullOrWhiteSpace($env:INPUT_HOSTNAME)) {
             "cloud-workstation-$($env:RUN_ID)"
           } else {
             $env:INPUT_HOSTNAME.Trim().ToLowerInvariant()
           }
-
-          # Tailscale hostnames must be valid DNS labels (a-z, 0-9, '-', 1-63 chars).
           $cleanHost = ($rawHost -replace '[^a-z0-9-]', '-').Trim('-')
           if ($cleanHost.Length -gt 63) {
             $cleanHost = $cleanHost.Substring(0, 63).TrimEnd('-')
@@ -70,20 +96,133 @@ jobs:
             $cleanHost = "cloud-workstation-$($env:RUN_ID)"
           }
 
+          $rawFolder = if ([string]::IsNullOrWhiteSpace($env:INPUT_REMOTE_FOLDER)) {
+            'cloud-workstation'
+          } else {
+            $env:INPUT_REMOTE_FOLDER.Trim()
+          }
+          $cleanFolder = ($rawFolder -replace '[^a-zA-Z0-9._/-]', '-').Trim('/', ' ')
+          if ($cleanFolder -match '\.\.') {
+            throw "Invalid remote_folder '$rawFolder'."
+          }
+          if ([string]::IsNullOrWhiteSpace($cleanFolder)) {
+            $cleanFolder = 'cloud-workstation'
+          }
+
+          $persistenceActive = ($env:INPUT_ENABLE_PERSISTENCE -eq 'true') -and ($env:HAS_RCLONE_CONF -eq 'true')
+          if (($env:INPUT_ENABLE_PERSISTENCE -eq 'true') -and ($env:HAS_RCLONE_CONF -ne 'true')) {
+            Write-Warning 'RCLONE_CONF secret is not set; starting without Google Drive persistence.'
+          }
+
           "duration_minutes=$duration" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "ts_hostname=$cleanHost" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Configured session duration: $duration minutes"
-          Write-Host "Configured Tailscale hostname: $cleanHost"
+          "persistence_active=$($persistenceActive.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sync_interval_minutes=$syncInterval" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "remote_folder=$cleanFolder" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "Configured session duration : $duration minutes"
+          Write-Host "Configured Tailscale host   : $cleanHost"
+          Write-Host "Google Drive persistence    : $persistenceActive"
+          if ($persistenceActive) {
+            Write-Host "Remote folder               : $cleanFolder"
+            Write-Host "Auto-sync interval          : every $syncInterval minutes"
+          }
 
       - name: Set up Windows workstation
         shell: pwsh
         env:
           WORKSTATION_PASSWORD: ${{ secrets.WORKSTATION_PASSWORD }}
           INSTALL_APPS: ${{ inputs.install_apps }}
+          PERSISTENCE_ACTIVE: ${{ steps.config.outputs.persistence_active }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installApps = ($env:INSTALL_APPS -eq 'true')
-          & .\scripts\setup.ps1 -InstallApps:$installApps
+          $enablePersistence = ($env:PERSISTENCE_ACTIVE -eq 'true')
+          & .\scripts\setup.ps1 -InstallApps:$installApps -EnablePersistence:$enablePersistence
+
+      - name: Configure Google Drive persistence and restore files
+        if: steps.config.outputs.persistence_active == 'true'
+        shell: pwsh
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          REMOTE_FOLDER: ${{ steps.config.outputs.remote_folder }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $stateDir = 'C:\ProgramData\cloud-workstation'
+          $rcloneConfPath = Join-Path $stateDir 'rclone.conf'
+          $syncDest = Join-Path $stateDir 'sync.ps1'
+          $excludeDest = Join-Path $stateDir 'rclone-exclude.txt'
+          $configPath = Join-Path $stateDir 'config.json'
+
+          Copy-Item -Path '.\scripts\sync.ps1' -Destination $syncDest -Force
+          Copy-Item -Path '.\scripts\rclone-exclude.txt' -Destination $excludeDest -Force
+
+          # Write rclone.conf securely (never print contents) and lock ACL.
+          [System.IO.File]::WriteAllText($rcloneConfPath, $env:RCLONE_CONF, (New-Object System.Text.UTF8Encoding($false)))
+          $confText = $env:RCLONE_CONF
+          Remove-Item Env:RCLONE_CONF -ErrorAction SilentlyContinue
+          & icacls.exe $rcloneConfPath /inheritance:r /grant:r 'SYSTEM:F' 'Administrators:F' 'workstation:R' | Out-Null
+
+          # Auto-detect remote name: prefer [gdrive], otherwise use the first remote section.
+          $sections = [regex]::Matches($confText, '(?m)^\s*\[([^\]]+)\]\s*$') |
+            ForEach-Object { $_.Groups[1].Value.Trim() }
+          if (-not $sections -or $sections.Count -eq 0) {
+            throw 'No remote sections (e.g., [gdrive]) found in RCLONE_CONF secret.'
+          }
+          $remoteName = if ($sections -contains 'gdrive') { 'gdrive' } else { $sections[0] }
+          Write-Host "Using rclone remote: [$remoteName]"
+
+          $configObj = @{
+            remote       = $remoteName
+            remoteFolder = $env:REMOTE_FOLDER
+            runId        = $env:RUN_ID
+            localRoot    = 'C:\Workstation'
+            excludeFile  = $excludeDest
+            driveLetter  = 'Z'
+          }
+          $configObj | ConvertTo-Json | Set-Content -Path $configPath -Encoding utf8
+
+          # Non-destructive restore from Google Drive -> C:\Workstation.
+          & $syncDest -Mode restore
+
+          # Create desktop shortcuts on Public Desktop and a workstation-only logon launcher.
+          $pwshExe = (Get-Command pwsh).Source
+          $shell = New-Object -ComObject WScript.Shell
+          $publicDesktop = 'C:\Users\Public\Desktop'
+
+          $s1 = $shell.CreateShortcut((Join-Path $publicDesktop 'Workstation Folder.lnk'))
+          $s1.TargetPath = 'C:\Workstation'
+          $s1.Description = 'Synced persistent folder (Workspace, Documents, VSCodeUser)'
+          $s1.Save()
+
+          $s2 = $shell.CreateShortcut((Join-Path $publicDesktop 'Sync Now.lnk'))
+          $s2.TargetPath = $pwshExe
+          $s2.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$syncDest`" -Mode syncnow"
+          $s2.Description = 'Manually sync C:\Workstation to Google Drive now'
+          $s2.Save()
+
+          $s3 = $shell.CreateShortcut((Join-Path $publicDesktop 'Save & Shut Down Workstation.lnk'))
+          $s3.TargetPath = $pwshExe
+          $s3.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$syncDest`" -Mode shutdown"
+          $s3.Description = 'Save all changes to Google Drive and cleanly stop this runner'
+          $s3.Save()
+
+          $s4 = $shell.CreateShortcut((Join-Path $publicDesktop 'Mount Google Drive (Z).lnk'))
+          $s4.TargetPath = $pwshExe
+          $s4.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$syncDest`" -Mode mount"
+          $s4.Description = 'Mount your Google Drive folder as Z:'
+          $s4.Save()
+
+          $startupCmd = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\cloud-workstation-logon.cmd'
+          @(
+            '@echo off',
+            'if /I not "%USERNAME%"=="workstation" exit /b 0',
+            "start `"`" /min `"$pwshExe`" -NoProfile -ExecutionPolicy Bypass -File `"$syncDest`" -Mode logon"
+          ) | Set-Content -Path $startupCmd -Encoding ascii
+
+          Write-Host 'Desktop shortcuts and workstation logon launcher created.'
 
       - name: Connect Tailscale
         uses: tailscale/github-action@v4
@@ -208,6 +347,7 @@ jobs:
         shell: pwsh
         env:
           TS_IP: ${{ steps.tailscale.outputs.ts_ip }}
+          PERSISTENCE_ACTIVE: ${{ steps.config.outputs.persistence_active }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -219,6 +359,7 @@ jobs:
           Write-Host "CPU cores: $($cs.NumberOfLogicalProcessors)"
           Write-Host "RAM: $([Math]::Round($cs.TotalPhysicalMemory / 1GB, 1)) GB"
           Write-Host "C: Free: $([Math]::Round($drive.Free / 1GB, 1)) GB"
+          Write-Host "Google Drive persistence: $($env:PERSISTENCE_ACTIVE)"
 
           Write-Host "`nDevelopment tools:"
           git --version
@@ -243,16 +384,25 @@ jobs:
           Write-Host "Active workstation user:"
           Get-LocalUser -Name workstation | Select-Object Name, Enabled, PasswordLastSet | Format-Table -AutoSize
 
-      - name: Keep runner available and monitor RDP sessions
+      - name: Keep runner available, monitor RDP, and auto-sync
         shell: pwsh
         env:
           DURATION_MINUTES: ${{ steps.config.outputs.duration_minutes }}
+          SYNC_INTERVAL_MINUTES: ${{ steps.config.outputs.sync_interval_minutes }}
+          PERSISTENCE_ACTIVE: ${{ steps.config.outputs.persistence_active }}
           TS_IP: ${{ steps.tailscale.outputs.ts_ip }}
           TS_HOSTNAME: ${{ steps.config.outputs.ts_hostname }}
         run: |
           $ErrorActionPreference = 'Continue'
           $durationMinutes = [int]$env:DURATION_MINUTES
+          $syncIntervalMinutes = [int]$env:SYNC_INTERVAL_MINUTES
+          $persistenceActive = ($env:PERSISTENCE_ACTIVE -eq 'true')
           $deadline = (Get-Date).AddMinutes($durationMinutes)
+          $nextSync = (Get-Date).AddMinutes($syncIntervalMinutes)
+
+          $stateDir = 'C:\ProgramData\cloud-workstation'
+          $syncScript = Join-Path $stateDir 'sync.ps1'
+          $shutdownFlag = Join-Path $stateDir 'shutdown.flag'
 
           Write-Host "=================================="
           Write-Host "CLOUD WORKSTATION IS RUNNING"
@@ -263,13 +413,32 @@ jobs:
           Write-Host "Username     : workstation"
           Write-Host "Password     : (WORKSTATION_PASSWORD secret)"
           Write-Host "Session time : $durationMinutes minutes (until $($deadline.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC)"
+          if ($persistenceActive) {
+            Write-Host "Persistence  : Google Drive active (C:\Workstation auto-sync every ${syncIntervalMinutes}m + Z:\ mount on login)"
+            Write-Host "Clean exit   : Double-click 'Save & Shut Down Workstation' on Desktop"
+          } else {
+            Write-Host "Persistence  : disabled (add RCLONE_CONF secret to enable Google Drive)"
+          }
           Write-Host "=================================="
           Write-Host "Connect with Remote Desktop (mstsc) to: $($env:TS_IP):3389"
-          Write-Host "Cancel this workflow run in GitHub Actions when you are done."
 
           $lastSnapshot = ''
           while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 30
+
+            if ($persistenceActive -and (Test-Path $shutdownFlag)) {
+              Write-Host "Shutdown signal received from 'Save & Shut Down Workstation'. Exiting cleanly."
+              break
+            }
+
+            if ($persistenceActive -and (Get-Date) -ge $nextSync) {
+              try {
+                & $syncScript -Mode backup
+              } catch {
+                Write-Warning "Auto-sync error: $($_.Exception.Message)"
+              }
+              $nextSync = (Get-Date).AddMinutes($syncIntervalMinutes)
+            }
 
             $svcStatus = (Get-Service -Name TermService -ErrorAction SilentlyContinue).Status
             $sessions = (qwinsta 2>$null | Out-String).Trim()
@@ -285,4 +454,32 @@ jobs:
             }
           }
 
-          Write-Host "Session duration reached ($durationMinutes minutes). Shutting down runner."
+          Write-Host "Runner keep-alive loop finished."
+
+      - name: Final save and credential cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $stateDir = 'C:\ProgramData\cloud-workstation'
+          $syncScript = Join-Path $stateDir 'sync.ps1'
+          $restoreOk = Join-Path $stateDir 'restore_completed.ok'
+          $finalOk = Join-Path $stateDir 'final_sync_done.ok'
+          $rcloneConf = Join-Path $stateDir 'rclone.conf'
+
+          if ((Test-Path $syncScript) -and (Test-Path $restoreOk) -and -not (Test-Path $finalOk) -and (Test-Path $rcloneConf)) {
+            Write-Host 'Running final backup sync to Google Drive...'
+            try {
+              & $syncScript -Mode backup
+              "done $(Get-Date -Format 'o')" | Set-Content -Path $finalOk -Encoding utf8
+            } catch {
+              Write-Warning "Final backup sync failed: $($_.Exception.Message)"
+            }
+          } else {
+            Write-Host 'Final backup skipped (already saved or persistence not active).'
+          }
+
+          if (Test-Path $rcloneConf) {
+            Remove-Item -Path $rcloneConf -Force -ErrorAction SilentlyContinue
+            Write-Host 'Removed rclone.conf credentials from runner.'
+          }

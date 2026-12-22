@@ -10,7 +10,8 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$InstallApps
+    [switch]$InstallApps,
+    [switch]$EnablePersistence
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,6 +130,32 @@ if ($InstallApps) {
     }
 } else {
     Write-Host 'Skipping optional desktop app installation (install_apps=false).'
+}
+
+if ($EnablePersistence) {
+    Write-Host 'Installing rclone and WinFsp for Google Drive persistence...'
+    if (Get-Command choco -ErrorAction SilentlyContinue) {
+        foreach ($pkg in @('rclone', 'winfsp')) {
+            Write-Host "Installing $pkg..."
+            & choco install $pkg -y --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) {
+                throw "Chocolatey failed to install '$pkg' (exit code $LASTEXITCODE)."
+            }
+        }
+    } else {
+        throw 'Chocolatey is required to install rclone and WinFsp.'
+    }
+
+    # Prepare local persistent directories outside C:\Users\workstation so Windows ProfileList stays clean.
+    foreach ($dir in @('C:\ProgramData\cloud-workstation', 'C:\Workstation', 'C:\Workstation\Workspace', 'C:\Workstation\Documents', 'C:\Workstation\Downloads', 'C:\Workstation\VSCodeUser')) {
+        if (-not (Test-Path $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+    }
+
+    # Restrict C:\ProgramData\cloud-workstation to SYSTEM, Administrators, and workstation.
+    & icacls.exe 'C:\ProgramData\cloud-workstation' /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' "${username}:(OI)(CI)M" | Out-Null
+    & icacls.exe 'C:\Workstation' /grant:r "${username}:(OI)(CI)M" | Out-Null
 }
 
 Write-Host 'Checking preinstalled tools...'
