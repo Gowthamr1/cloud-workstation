@@ -168,7 +168,7 @@ if ($EnablePersistence) {
     }
 
     # Prepare local persistent directories outside C:\Users\workstation so Windows ProfileList stays clean.
-    foreach ($dir in @('C:\ProgramData\cloud-workstation', 'C:\Workstation', 'C:\Workstation\Workspace', 'C:\Workstation\Documents', 'C:\Workstation\Downloads', 'C:\Workstation\VSCodeUser')) {
+    foreach ($dir in @('C:\ProgramData\cloud-workstation', 'C:\Workstation', 'C:\Workstation\Workspace', 'C:\Workstation\Documents', 'C:\Workstation\Downloads', 'C:\Workstation\VSCodeUser', 'C:\Workstation\UserProfile')) {
         if (-not (Test-Path $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }

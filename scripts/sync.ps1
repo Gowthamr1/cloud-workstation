@@ -3,12 +3,14 @@
     Handles Google Drive / rclone persistence for Cloud Workstation.
 .DESCRIPTION
     Modes:
-      restore   - Non-destructively copies saved data from cloud storage into C:\Workstation.
-      backup    - Syncs C:\Workstation (and VS Code User settings if present) back to cloud storage
-                  with versioned --backup-dir archiving. Refuses to run unless restore succeeded.
+      restore   - Non-destructively copies saved data from cloud storage into C:\Workstation
+                  (and stages saved UserProfile into C:\Workstation\UserProfile).
+      backup    - Syncs C:\Workstation (with versioned --backup-dir archiving) and copies
+                  C:\Users\workstation (excluding OS/cache files) back to cloud storage.
+                  Refuses to overwrite cloud data unless restore succeeded.
       mount     - Mounts <remote>:<folder>/drive as Z:\ inside the interactive RDP session.
-      logon     - Runs inside the `workstation` RDP session on logon (restores VS Code settings
-                  link/copy and mounts Z:\).
+      logon     - Runs inside the `workstation` RDP session on logon (restores staged
+                  UserProfile into C:\Users\workstation, applies VS Code settings, mounts Z:\).
       syncnow   - Interactive manual sync triggered from the desktop shortcut.
       shutdown  - Runs final sync, marks completion, and signals the workflow to shut down cleanly.
 #>
@@ -25,6 +27,7 @@ $stateDir   = 'C:\ProgramData\cloud-workstation'
 $configPath = Join-Path $stateDir 'config.json'
 $rcloneConf = Join-Path $stateDir 'rclone.conf'
 $restoreOk  = Join-Path $stateDir 'restore_completed.ok'
+$profileOk  = Join-Path $stateDir 'profile_restored.ok'
 $finalOk    = Join-Path $stateDir 'final_sync_done.ok'
 $shutdownFg = Join-Path $stateDir 'shutdown.flag'
 $lockFile   = Join-Path $stateDir 'sync.lock'
@@ -81,7 +84,7 @@ function Release-SyncLock {
 }
 
 function Ensure-WorkstationFolders([string]$Root) {
-    foreach ($sub in @('', 'Workspace', 'Documents', 'Downloads', 'VSCodeUser')) {
+    foreach ($sub in @('', 'Workspace', 'Documents', 'Downloads', 'VSCodeUser', 'UserProfile')) {
         $target = if ($sub) { Join-Path $Root $sub } else { $Root }
         if (-not (Test-Path $target)) {
             New-Item -ItemType Directory -Path $target -Force | Out-Null
@@ -150,6 +153,40 @@ function Invoke-RcloneBackup {
                 throw "rclone sync failed for '$folder' (exit code $LASTEXITCODE)."
             }
         }
+
+        # Back up C:\Users\workstation (sessions, dotfiles, Desktop, Documents, AppData configs/sessions)
+        # using non-destructive `rclone copy --update` so locked/deleted browser files never wipe backups.
+        if ($Cfg.backupProfile -eq $true) {
+            $userProfileDir = 'C:\Users\workstation'
+            $profileExclude = $Cfg.profileExcludeFile
+            if (-not (Test-Path $profileOk)) {
+                Write-SyncLog 'SKIP UserProfile backup: workstation has not logged in yet (protecting saved cloud profile).'
+            } elseif (Test-Path $userProfileDir) {
+                Write-SyncLog "Backing up C:\Users\workstation -> $remoteBase/UserProfile ..."
+                $profileArgs = @(
+                    'copy', $userProfileDir, "$remoteBase/UserProfile",
+                    '--config', $rcloneConf,
+                    '--update',
+                    '--skip-links',
+                    '--fast-list',
+                    '--transfers', '4',
+                    '--checkers', '8',
+                    '--retries', '2',
+                    '--low-level-retries', '3',
+                    '--stats', '15s',
+                    '--stats-one-line'
+                )
+                if ($profileExclude -and (Test-Path $profileExclude)) {
+                    $profileArgs += @('--exclude-from', $profileExclude)
+                }
+                & $Rclone @profileArgs
+                if ($LASTEXITCODE -ne 0) {
+                    Write-SyncLog "WARN: UserProfile backup exited with code $LASTEXITCODE (some files may be locked by running apps like Chrome). Unlocked files were still copied."
+                    $global:LASTEXITCODE = 0
+                }
+            }
+        }
+
         Write-SyncLog 'Backup sync completed cleanly.'
     } finally {
         Release-SyncLock
@@ -254,6 +291,40 @@ switch ($Mode) {
             }
         }
 
+        # Stage saved C:\Users\workstation into C:\Workstation\UserProfile so we never pre-create
+        # C:\Users\workstation before Windows registers the profile in ProfileList.
+        if ($cfg.backupProfile -eq $true) {
+            $profileStage = Join-Path $cfg.localRoot 'UserProfile'
+            Write-SyncLog "Checking remote folder $remoteBase/UserProfile ..."
+            $lsCheck = & $rclone lsf "$remoteBase/UserProfile" --config $rcloneConf 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $global:LASTEXITCODE = 0
+                Write-SyncLog "Remote folder $remoteBase/UserProfile does not exist yet; starting fresh profile."
+            } else {
+                Write-SyncLog "Staging $remoteBase/UserProfile -> $profileStage ..."
+                $stageArgs = @(
+                    'copy', "$remoteBase/UserProfile", $profileStage,
+                    '--config', $rcloneConf,
+                    '--skip-links',
+                    '--fast-list',
+                    '--transfers', '4',
+                    '--checkers', '8',
+                    '--retries', '3',
+                    '--low-level-retries', '5',
+                    '--stats', '15s',
+                    '--stats-one-line'
+                )
+                if ($cfg.profileExcludeFile -and (Test-Path $cfg.profileExcludeFile)) {
+                    $stageArgs += @('--exclude-from', $cfg.profileExcludeFile)
+                }
+                & $rclone @stageArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "rclone restore failed for 'UserProfile' (exit code $LASTEXITCODE)."
+                }
+            }
+        }
+
+        $global:LASTEXITCODE = 0
         "restored $(Get-Date -Format 'o')" | Set-Content -Path $restoreOk -Encoding utf8
         Write-SyncLog 'Initial restore complete. Auto-backup is now armed.'
     }
@@ -270,7 +341,33 @@ switch ($Mode) {
         # Only run for the interactive `workstation` user.
         if ($env:USERNAME -ine 'workstation') { return }
 
-        # Restore saved VS Code settings into the newly created user profile.
+        # Restore staged UserProfile into C:\Users\workstation once Windows has created the profile.
+        if (($cfg.backupProfile -eq $true) -and -not (Test-Path $profileOk)) {
+            $profileStage = Join-Path $cfg.localRoot 'UserProfile'
+            if ((Test-Path $profileStage) -and (Get-ChildItem $profileStage -Force -ErrorAction SilentlyContinue)) {
+                Write-SyncLog "Restoring staged UserProfile into $env:USERPROFILE ..."
+                $restoreArgs = @(
+                    'copy', $profileStage, $env:USERPROFILE,
+                    '--skip-links',
+                    '--transfers', '4',
+                    '--checkers', '8'
+                )
+                if ($cfg.profileExcludeFile -and (Test-Path $cfg.profileExcludeFile)) {
+                    $restoreArgs += @('--exclude-from', $cfg.profileExcludeFile)
+                }
+                & $rclone @restoreArgs
+                if ($LASTEXITCODE -ne 0) {
+                    Write-SyncLog "WARN: Some UserProfile files could not be restored (exit code $LASTEXITCODE)."
+                    $global:LASTEXITCODE = 0
+                } else {
+                    Write-SyncLog 'UserProfile restore completed.'
+                }
+            }
+            "profile_ready $(Get-Date -Format 'o')" | Set-Content -Path $profileOk -Encoding utf8
+            Write-SyncLog 'UserProfile auto-backup is now armed.'
+        }
+
+        # Restore saved VS Code settings into the newly created user profile (if not already populated).
         $savedVsCode = Join-Path $cfg.localRoot 'VSCodeUser'
         $vsCodeUserDir = Join-Path $env:APPDATA 'Code\User'
         if ((Test-Path $savedVsCode) -and (Get-ChildItem $savedVsCode -ErrorAction SilentlyContinue)) {
@@ -289,7 +386,7 @@ switch ($Mode) {
         Write-Host '========================================='
         try {
             Invoke-RcloneBackup -Cfg $cfg -Rclone $rclone
-            Write-Host "`nAll synced folders (Workspace, Documents, VS Code settings) are saved to Google Drive." -ForegroundColor Green
+            Write-Host "`nAll synced folders (C:\Workstation + C:\Users\workstation) are saved to Google Drive." -ForegroundColor Green
         } catch {
             Write-Host "`nERROR: $($_.Exception.Message)" -ForegroundColor Red
         }
@@ -301,8 +398,9 @@ switch ($Mode) {
         Write-Host '========================================='
         Write-Host '  Save & Shut Down Cloud Workstation'
         Write-Host '========================================='
-        Write-Host 'This will sync C:\Workstation (Workspace, Documents, VS Code settings)'
-        Write-Host 'to Google Drive and then cleanly stop this GitHub Actions runner.'
+        Write-Host 'Tip: Close Chrome/VS Code first so session databases unlock cleanly.' -ForegroundColor Yellow
+        Write-Host 'This will save C:\Workstation and C:\Users\workstation to Google Drive'
+        Write-Host 'and then cleanly stop this GitHub Actions runner.'
         Write-Host ''
         $confirm = Read-Host 'Type Y to save and shut down (anything else cancels)'
         if ($confirm -notmatch '^(y|yes)$') {

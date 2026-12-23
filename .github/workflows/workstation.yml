@@ -33,6 +33,11 @@ on:
         required: false
         default: "cloud-workstation"
         type: string
+      backup_user_profile:
+        description: "Also back up and restore C:\\Users\\workstation (sessions, dotfiles, Desktop, Documents, AppData configs)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -146,6 +151,7 @@ jobs:
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           REMOTE_FOLDER: ${{ steps.config.outputs.remote_folder }}
+          BACKUP_USER_PROFILE: ${{ inputs.backup_user_profile }}
           RUN_ID: ${{ github.run_id }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -154,10 +160,12 @@ jobs:
           $rcloneConfPath = Join-Path $stateDir 'rclone.conf'
           $syncDest = Join-Path $stateDir 'sync.ps1'
           $excludeDest = Join-Path $stateDir 'rclone-exclude.txt'
+          $profileExcludeDest = Join-Path $stateDir 'profile-exclude.txt'
           $configPath = Join-Path $stateDir 'config.json'
 
           Copy-Item -Path '.\scripts\sync.ps1' -Destination $syncDest -Force
           Copy-Item -Path '.\scripts\rclone-exclude.txt' -Destination $excludeDest -Force
+          Copy-Item -Path '.\scripts\profile-exclude.txt' -Destination $profileExcludeDest -Force
 
           # Write rclone.conf securely (never print contents) and lock ACL.
           [System.IO.File]::WriteAllText($rcloneConfPath, $env:RCLONE_CONF, (New-Object System.Text.UTF8Encoding($false)))
@@ -191,14 +199,17 @@ jobs:
           }
 
           $configObj = @{
-            remote       = $remoteName
-            remoteFolder = $env:REMOTE_FOLDER
-            runId        = $env:RUN_ID
-            localRoot    = 'C:\Workstation'
-            excludeFile  = $excludeDest
-            driveLetter  = 'Z'
+            remote             = $remoteName
+            remoteFolder       = $env:REMOTE_FOLDER
+            runId              = $env:RUN_ID
+            localRoot          = 'C:\Workstation'
+            excludeFile        = $excludeDest
+            profileExcludeFile = $profileExcludeDest
+            backupProfile      = ($env:BACKUP_USER_PROFILE -eq 'true')
+            driveLetter        = 'Z'
           }
           $configObj | ConvertTo-Json | Set-Content -Path $configPath -Encoding utf8
+          Write-Host "UserProfile backup (C:\Users\workstation): $($configObj.backupProfile)"
 
           # Non-destructive restore from Google Drive -> C:\Workstation.
           & $syncDest -Mode restore

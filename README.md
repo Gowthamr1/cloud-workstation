@@ -19,8 +19,9 @@ Private **Windows RDP cloud workstation** powered by GitHub Actions, secured str
   - Disables built-in broad `Remote Desktop` firewall rules until Tailscale connects
   - Optionally installs **Google Chrome** and **VS Code** via Chocolatey
   - Installs **rclone** and **WinFsp** when Google Drive persistence is active
-- **Persistence helper:** [scripts/sync.ps1](scripts/sync.ps1) + [scripts/rclone-exclude.txt](scripts/rclone-exclude.txt)
-  - **`C:\Workstation`** (fast local SSD, auto-synced): `Workspace`, `Documents`, and `VSCodeUser` settings
+- **Persistence helper:** [scripts/sync.ps1](scripts/sync.ps1) + [scripts/rclone-exclude.txt](scripts/rclone-exclude.txt) + [scripts/profile-exclude.txt](scripts/profile-exclude.txt)
+  - **`C:\Workstation`** (fast local SSD, auto-synced with versioned archiving): `Workspace`, `Documents`, and `VSCodeUser` settings
+  - **`C:\Users\workstation`** (optional, enabled by default via `backup_user_profile`): backs up Desktop, Documents, Downloads, dotfiles (`.ssh`, `.config`, `.gitconfig`, `.vscode`, etc.), and app configs/sessions using non-destructive `rclone copy --update`, while skipping OS hives (`NTUSER.DAT*`), Windows junctions, `rclone-cache`, and rebuildable browser/app caches. Staged into `C:\Workstation\UserProfile` on boot and restored cleanly on first RDP login.
   - **`Z:\` drive** (on-demand Google Drive mount via WinFsp): put huge files, datasets, videos, ISOs, or backups here with **0s** download time on boot
   - **Versioned archive (`archive/<run-id>/`)**: overwritten or deleted files during sync are moved to an archive folder in Google Drive instead of being permanently deleted
   - **Safety guard**: backups refuse to run unless the initial boot restore succeeded
@@ -70,12 +71,15 @@ Google Drive/cloud-workstation/
 ├── sync/
 │   ├── Workspace/     <-> C:\Workstation\Workspace
 │   ├── Documents/     <-> C:\Workstation\Documents
-│   └── VSCodeUser/    <-> VS Code settings/keybindings/snippets
+│   ├── VSCodeUser/    <-> VS Code settings/keybindings/snippets
+│   └── UserProfile/   <-> C:\Users\workstation (staged on boot, restored on login)
 ├── drive/             <-> Mounted live as Z:\ inside RDP
 └── archive/<run-id>/  <-- Automatic backups of overwritten/deleted files
 ```
 
-*(By default, rebuildable caches like `node_modules`, `.venv`, `__pycache__`, and `.tmp` files are skipped via [scripts/rclone-exclude.txt](scripts/rclone-exclude.txt).)*
+*(Note on Chrome/Edge sessions: bookmarks, extensions, settings, history, and non-DPAPI app configs/tokens like SSH, Git, and CLI tools restore directly. Windows DPAPI encrypts browser **cookies/saved passwords** per-machine, so Chrome/Edge may still ask you to sign in again on a brand-new runner. Close Chrome/VS Code before clicking **Save & Shut Down Workstation** so locked session files flush cleanly.)*
+
+*(By default, rebuildable caches like `node_modules`, `.venv`, `__pycache__`, and `.tmp` files are skipped via [scripts/rclone-exclude.txt](scripts/rclone-exclude.txt) and [scripts/profile-exclude.txt](scripts/profile-exclude.txt).)*
 
 ## Usage
 

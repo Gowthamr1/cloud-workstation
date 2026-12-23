@@ -1,0 +1,98 @@
+# Windows user registry hives and OS-managed metadata (never restore over live profile)
+/NTUSER.DAT*
+/ntuser.dat*
+/ntuser.ini
+/ntuser.pol
+
+# Windows legacy NTFS junctions inside C:\Users\<user>
+/Application Data/**
+/Local Settings/**
+/My Documents/**
+/NetHood/**
+/PrintHood/**
+/Recent/**
+/SendTo/**
+/Start Menu/**
+/Templates/**
+/Cookies/**
+
+# Critical: prevent infinite feedback loop with Z:\ Google Drive mount
+/AppData/Local/rclone-cache/**
+
+# Volatile Windows & OS caches
+/AppData/Local/Temp/**
+/AppData/Local/Microsoft/Windows/**
+/AppData/Local/Microsoft/WindowsApps/**
+/AppData/Local/Microsoft/OneDrive/**
+/AppData/Local/Packages/**
+/AppData/Local/CrashDumps/**
+/AppData/Local/D3DSCache/**
+/AppData/Local/IconCache.db
+/AppData/Local/Comms/**
+/AppData/Local/ConnectedDevicesPlatform/**
+/AppData/Local/PlaceholderTileLogoFolder/**
+/AppData/Local/Publishers/**
+/AppData/Local/Programs/**
+/AppData/Local/ElevatedDiagnostics/**
+/AppData/Local/ToastNotificationManagerCompat/**
+/AppData/Local/Microsoft/Edge/User Data/**/Cache/**
+/AppData/Local/Microsoft/Edge/User Data/**/Code Cache/**
+/AppData/Local/Microsoft/Edge/User Data/**/GPUCache/**
+
+# App/browser rebuildable caches (keeps bookmarks, extensions, settings, history, sessions)
+**/Cache/**
+**/Cache_Data/**
+**/Code Cache/**
+**/GPUCache/**
+**/DawnCache/**
+**/DawnGraphiteCache/**
+**/DawnWebGPUCache/**
+**/ShaderCache/**
+**/GrShaderCache/**
+**/GraphiteDawnCache/**
+**/Service Worker/CacheStorage/**
+**/Service Worker/ScriptCache/**
+**/blob_storage/**
+**/Crashpad/**
+**/BrowserMetrics/**
+**/Safe Browsing/**
+**/component_crx_cache/**
+**/extensions_crx_cache/**
+**/OptimizationGuide*/**
+**/WasmTtsEngine/**
+**/WidevineCdm/**
+**/OnDeviceHeadSuggestModel/**
+**/ZxcvbnData/**
+**/CachedData/**
+**/CachedExtensionVSIXs/**
+**/CachedExtensions/**
+**/logs/**
+
+# Dev tool caches & temp files (keeps .git, .ssh, .config, .vscode, source code)
+node_modules/**
+.venv/**
+venv/**
+__pycache__/**
+*.pyc
+.cache/**
+.npm/**
+.nuget/packages/**
+.gradle/caches/**
+.cargo/registry/**
+
+# Locks and temporary junk
+**/SingletonLock
+**/SingletonSocket
+**/SingletonCookie
+**/lockfile
+**/LOCK
+**/*.tmp
+**/*.temp
+**/*.crdownload
+**/*.part
+**/*.swp
+~$*
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/**
+System Volume Information/**
